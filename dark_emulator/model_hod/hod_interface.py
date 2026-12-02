@@ -67,6 +67,16 @@ _SAT_MODELS = {  # sat_model -> required satellite parameters (hod_type="indepen
 }
 _STANDARD_HOD_PARAMS = ("logMmin", "sigma_sq", "logM1", "alpha", "kappa")
 _COMMON_PARAMS = ("poff", "Roff", "sat_dist_type")
+_INC_KEYS = {  # hod_type -> optional incompleteness parameters
+    "standard": ("alpha_inc", "logM_inc"),
+    "independent": ("alpha_inc_gal", "logM_inc_gal"),
+}
+_INC_MEANING = {
+    "standard": "halo-level incompleteness: each halo is kept with its central and all its "
+                "satellites, or dropped as a whole",
+    "independent": "galaxy-level incompleteness: each central and each satellite is kept "
+                   "independently",
+}
 
 
 def _validate_gparams(gparams):
@@ -101,8 +111,18 @@ def _validate_gparams(gparams):
     missing = [k for k in required + _COMMON_PARAMS if gparams.get(k) is None]
     if missing:
         raise ValueError(f"{label} requires {', '.join(missing)}")
-    if (gparams.get("alpha_inc") is None) != (gparams.get("logM_inc") is None):
-        raise ValueError("alpha_inc and logM_inc must be given together, or both omitted")
+    # Incompleteness: halo-level (alpha_inc, logM_inc) for the standard HOD,
+    # galaxy-level (alpha_inc_gal, logM_inc_gal) for the independent HOD.
+    inc_keys, other_keys = _INC_KEYS[hod_type], _INC_KEYS[
+        "standard" if hod_type == "independent" else "independent"]
+    given = [k for k in other_keys if gparams.get(k) is not None]
+    if given:
+        raise ValueError(
+            f"{', '.join(given)} {'is' if len(given) == 1 else 'are'} not used with "
+            f"hod_type={hod_type!r}; use {' and '.join(inc_keys)} instead "
+            f"({_INC_MEANING[hod_type]})")
+    if (gparams.get(inc_keys[0]) is None) != (gparams.get(inc_keys[1]) is None):
+        raise ValueError(f"{' and '.join(inc_keys)} must be given together, or both omitted")
 
     if hod_type == "independent":
         if cen_model == "hmq":
@@ -329,12 +349,32 @@ class darkemu_x_hod(base_class):
 
                 - **sat_dist_type** (*float*): Profile of satellite distribution. Valid values are 'emulator' or 'NFW'. When 'NFW', concentration is specified in **config** parameter (see ``dark_emulator.model_hod.hod_interface.darkemu_x_hod``)
 
-           - incompleteness parameters
+           - incompleteness parameters (when `hod_type` is `'standard'`; halo-level incompleteness)
 
                 - **alpha_inc** (*float*): Incompleteness parameter, :math:`\alpha_\mathrm{inc}`
                 - **logM_inc** (*float*): Incompleteness parameter, :math:`\log M_\mathrm{inc}`
 
-                Both are optional; if both are omitted (or None), no incompleteness is applied, i.e. :math:`f_\mathrm{inc} = 1`. They must be given together. (Before the `'independent'` HOD was added, both were required.)
+                A halo of mass :math:`M_h` is kept, with its central and all its satellites, with probability
+                :math:`f_\mathrm{inc}(M_h) = \min[1, \max[0, 1+\alpha_\mathrm{inc}(\log M_h - \log M_\mathrm{inc})]]`,
+                and is dropped as a whole otherwise (More et al. 2015). Both :math:`\langle N_\mathrm{cen}\rangle` and
+                :math:`\langle N_\mathrm{sat}\rangle` are multiplied by :math:`f_\mathrm{inc}`, and so are the 1-halo
+                pair counts :math:`\langle N_\mathrm{cen}N_\mathrm{sat}\rangle` and :math:`\langle N_\mathrm{sat}(N_\mathrm{sat}-1)\rangle`.
+                The factor is stored as ``f_inc``.
+
+           - incompleteness parameters (when `hod_type` is `'independent'`; galaxy-level incompleteness)
+
+                - **alpha_inc_gal** (*float*): :math:`\alpha_\mathrm{inc,gal}`
+                - **logM_inc_gal** (*float*): :math:`\log M_\mathrm{inc,gal}`
+
+                Each galaxy, central or satellite, in a halo of mass :math:`M_h` is kept independently with probability
+                :math:`f_\mathrm{inc,gal}(M_h) = \min[1, \max[0, 1+\alpha_\mathrm{inc,gal}(\log M_h - \log M_\mathrm{inc,gal})]]`.
+                :math:`\langle N_\mathrm{cen}\rangle` and :math:`\langle N_\mathrm{sat}\rangle` are multiplied by
+                :math:`f_\mathrm{inc,gal}`, and the 1-halo pair counts by :math:`f_\mathrm{inc,gal}^2`.
+                The factor is stored as ``f_inc_gal``.
+
+                In either case both parameters are optional; if both are omitted (or None), no incompleteness is applied.
+                They must be given together. The parameters of the other `hod_type` raise ``ValueError``.
+                (Before the `'independent'` HOD was added, **alpha_inc** and **logM_inc** were required.)
 
            Missing parameters, unknown model names, and out-of-range values of **p_max**, **sigma_M**, **f_max**, **logMmin**, **a** and **b** raise ``ValueError``.
 
@@ -963,14 +1003,16 @@ class darkemu_x_hod(base_class):
             lambda_sat[sel] = ((self.Mh[sel]-kappa*Mmin)/M1)**alpha
             Nsat = Ncen*lambda_sat
 
-        if self.gparams.get("alpha_inc") is not None:
-            alpha_inc = self.gparams["alpha_inc"]
-            logM_inc = self.gparams["logM_inc"]
-            f_inc = np.maximum(0., np.minimum(
-                1., 1.+alpha_inc*(np.log10(self.Mh) - logM_inc)))
+        # Incompleteness. Standard: halo-level f_inc; the 1-halo terms scale as f_inc, because
+        # Ncen*lambda_sat^2 and Nsat = Ncen*lambda_sat carry one factor of Ncen.
+        # Independent: galaxy-level f_inc_gal; the 1-halo terms scale as f_inc_gal^2, because
+        # they are built from Ncen*Nsat and Nsat^2. The two are stored under different names.
+        if self.gparams.get("hod_type", "standard") == "independent":
+            f_inc = self._incompleteness("alpha_inc_gal", "logM_inc_gal")
+            self.f_inc, self.f_inc_gal = None, f_inc
         else:
-            f_inc = np.ones_like(self.Mh)  # no incompleteness parameters given
-        self.f_inc = f_inc
+            f_inc = self._incompleteness("alpha_inc", "logM_inc")
+            self.f_inc, self.f_inc_gal = f_inc, None
 
         self.Ncen = Ncen*f_inc
         self.Nsat = Nsat*f_inc
@@ -979,6 +1021,13 @@ class darkemu_x_hod(base_class):
         self.Ncen_mat = np.tile(self.Ncen, (len(self.fftlog_2h.k), 1)).transpose()
 
         self.HOD_computed = True
+
+    def _incompleteness(self, alpha_key, logM_key):
+        """min[1, max[0, 1 + alpha (log Mh - logM)]], or 1 if the parameters are omitted."""
+        if self.gparams.get(alpha_key) is None:
+            return np.ones_like(self.Mh)
+        return np.maximum(0., np.minimum(
+            1., 1.+self.gparams[alpha_key]*(np.log10(self.Mh) - self.gparams[logM_key])))
 
     def _compute_independent_occupations(self):
         """<Ncen> and <Nsat> for hod_type="independent" (parameters checked in set_galaxy)."""

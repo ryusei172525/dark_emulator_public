@@ -104,12 +104,42 @@ def test_incompleteness_parameters(hod):
     # optional: omitted (or None) means no incompleteness
     hod.set_galaxy(gparam('asymsigmoid'))
     hod.get_ng(REDSHIFT)
-    assert np.all(hod.f_inc == 1)
-    hod.set_galaxy(gparam('asymsigmoid', alpha_inc=None, logM_inc=None))
+    assert np.all(hod.f_inc_gal == 1) and hod.f_inc is None
+    hod.set_galaxy(gparam('asymsigmoid', alpha_inc_gal=None, logM_inc_gal=None))
     hod.get_ng(REDSHIFT)
-    assert np.all(hod.f_inc == 1)
+    assert np.all(hod.f_inc_gal == 1)
+    standard = {k: v for k, v in STANDARD.items() if k not in ('alpha_inc', 'logM_inc')}
+    hod.set_galaxy(standard)
+    hod.get_ng(0.55)
+    assert np.all(hod.f_inc == 1) and hod.f_inc_gal is None
     # must be given together
-    with pytest.raises(ValueError, match='alpha_inc'):
-        hod.set_galaxy(gparam('asymsigmoid', alpha_inc=0.44))
+    with pytest.raises(ValueError, match='alpha_inc_gal'):
+        hod.set_galaxy(gparam('asymsigmoid', alpha_inc_gal=0.44))
     with pytest.raises(ValueError, match='alpha_inc'):
         hod.set_galaxy(dict(STANDARD, logM_inc=None))
+
+
+def test_galaxy_level_incompleteness(hod):
+    inc = {'alpha_inc_gal': 0.44, 'logM_inc_gal': 13.57}
+    hod.set_galaxy(gparam('asymsigmoid'))
+    hod.get_ng(REDSHIFT)
+    Ncen, Nsat = hod.Ncen.copy(), hod.Nsat.copy()
+    hod.set_galaxy(gparam('asymsigmoid', **inc))
+    hod.get_ng(REDSHIFT)
+    f = hod.f_inc_gal
+    assert np.any(f < 1)
+    np.testing.assert_allclose(f, np.clip(1 + 0.44*(np.log10(hod.Mh) - 13.57), 0, 1))
+    np.testing.assert_allclose(hod.Ncen, f*Ncen)
+    np.testing.assert_allclose(hod.Nsat, f*Nsat)
+    assert np.all(np.isfinite(hod.get_wp(RP, REDSHIFT)))
+
+
+@pytest.mark.parametrize("hod_type,key,value", [
+    ('independent', 'alpha_inc', 0.44), ('independent', 'logM_inc', 13.57),
+    ('standard', 'alpha_inc_gal', 0.44), ('standard', 'logM_inc_gal', 13.57)])
+def test_incompleteness_of_other_hod_type_raises(hod, hod_type, key, value):
+    # halo-level (alpha_inc, logM_inc) and galaxy-level (alpha_inc_gal, logM_inc_gal)
+    # incompleteness are different quantities and are not interchangeable
+    params = gparam('asymsigmoid') if hod_type == 'independent' else dict(STANDARD)
+    with pytest.raises(ValueError, match=key):
+        hod.set_galaxy({**params, key: value})
