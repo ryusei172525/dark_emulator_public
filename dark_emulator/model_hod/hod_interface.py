@@ -70,9 +70,9 @@ _COMMON_PARAMS = ("poff", "Roff", "sat_dist_type")
 
 
 def _validate_gparams(gparams):
-    """Check model names and that every parameter the chosen HOD needs is present.
+    """Check the HOD model names, the required parameters and their ranges.
 
-    Raises ValueError with the list of missing keys, so that a forgotten
+    Raises ValueError naming the offending key, so that a missing or invalid
     parameter is never silently replaced by a default value.
     """
     hod_type = gparams.get("hod_type", "standard")
@@ -101,8 +101,57 @@ def _validate_gparams(gparams):
     missing = [k for k in required + _COMMON_PARAMS if gparams.get(k) is None]
     if missing:
         raise ValueError(f"{label} requires {', '.join(missing)}")
-    if ("alpha_inc" in gparams) != ("logM_inc" in gparams):
-        raise ValueError("alpha_inc and logM_inc must be given together")
+    if (gparams.get("alpha_inc") is None) != (gparams.get("logM_inc") is None):
+        raise ValueError("alpha_inc and logM_inc must be given together, or both omitted")
+
+    if hod_type == "independent":
+        if cen_model == "hmq":
+            _check_range(gparams, "p_max", 0., 1.)
+            _check_range(gparams, "sigma_M", 0., np.inf)
+        else:
+            _check_range(gparams, "f_max", 0., 1.)
+            _check_range(gparams, "logMmin", 0., np.inf)
+            _check_range(gparams, "a", 0., np.inf)
+            _check_range(gparams, "b", 0., np.inf)
+
+
+def _check_range(gparams, key, low, high):
+    """Raise ValueError unless low < gparams[key] <= high (high = inf: low < value < inf)."""
+    value = gparams[key]
+    ok = low < value < high if np.isinf(high) else low < value <= high
+    if not ok:
+        interval = f"({low:g}, inf)" if np.isinf(high) else f"({low:g}, {high:g}]"
+        raise ValueError(f"{key} must be in {interval}, got {value!r}")
+
+
+def _hmq_central(logMh, p_max, sigma_M, logMc, gamma):
+    """Central occupation of the modified HMQ model (Alam et al. 2020 without the Q term).
+
+    <Ncen> is proportional to phi(x) Phi(gamma x), with x = (log Mh - log Mc)/sigma_M,
+    phi and Phi the standard normal pdf and cdf. The amplitude is normalized so that
+    the maximum of <Ncen> over halo mass equals p_max.
+    """
+    def log_shape(x):
+        return -0.5*x**2 + special.log_ndtr(gamma*x)
+
+    # phi(x) Phi(gamma x) is a skew-normal density, unimodal with its mode at |x| < 1.
+    res = optimize.minimize_scalar(
+        lambda x: -log_shape(x), bounds=(-2., 2.), method="bounded", options={"xatol": 1e-10})
+    x = (logMh - logMc)/sigma_M
+    return p_max*np.exp(log_shape(x) + res.fun)
+
+
+def _asymsigmoid_central(logMh, f_max, logMmin, a, b):
+    """Central occupation of the asymmetric sigmoid (Linde et al. 2026, Eq. 42).
+
+    <Ncen> = f_max / {1 + [C(a,b) logMmin/logMh]^(1/a)}^(1/b), with
+    C(a,b) = (2^b - 1)^a so that <Ncen(Mmin)> = f_max/2. Evaluated in log space,
+    which keeps it finite for b as small as ~1e-10.
+    """
+    y = b*np.log(2.)
+    log_c_over_a = y + np.log1p(-np.exp(-y)) if y > 30. else np.log(np.expm1(y))  # log(2^b - 1)
+    log_bracket = log_c_over_a + np.log(logMmin/logMh)/a
+    return f_max*np.exp(-np.logaddexp(0., log_bracket)/b)
 
 
 class darkemu_x_hod(base_class):
@@ -229,9 +278,9 @@ class darkemu_x_hod(base_class):
 
            This method sets galaxy parameter through a dictionary. See `Miyatake et al (2021) <https://ui.adsabs.harvard.edu/abs/2021arXiv210100113M/abstract>`_ for the definition of galaxy parameters. Here is the list of keys.
 
-           - **hod_type** (*str*): The type of HOD model to use. Options are `'standard'` (default; satellites conditioned on centrals) or `'independent'` (central and satellite occupations treated as independent, e.g. for ELG-like samples whose central occupation does not reach unity; central form chosen by `cen_model`, satellite form chosen by `sat_model`).
+           - **hod_type** (*str*): The type of HOD model. Options are `'standard'` (default), in which satellites are conditioned on centrals, and `'independent'`, in which central and satellite occupations are treated as independent, :math:`\langle N_\mathrm{cen}N_\mathrm{sat}\rangle = \langle N_\mathrm{cen}\rangle\langle N_\mathrm{sat}\rangle` and :math:`\langle N_\mathrm{sat}(N_\mathrm{sat}-1)\rangle = \langle N_\mathrm{sat}\rangle^2` in the 1-halo terms. The latter is meant for samples whose central occupation does not reach unity, e.g. emission-line galaxies.
 
-           - HOD parameters (Standard, when `hod_type` is `'standard'` or not specified):
+           - HOD parameters (when `hod_type` is `'standard'`):
 
                 - **logMmin** (*float*): Central HOD parameter, :math:`\log M_\mathrm{min}`
                 - **sigma_sq** (*float*): Central HOD parameter, :math:`\sigma^2`
@@ -239,46 +288,37 @@ class darkemu_x_hod(base_class):
                 - **alpha** (*float*): Satellite HOD parameter, :math:`\alpha`
                 - **kappa** (*float*): Satellite HOD parameter, :math:`\kappa`
 
-           - HOD parameters (when `hod_type` is `'independent'`; central and satellite occupations
-             are treated as independent, with their functional forms chosen by `cen_model` and
-             `sat_model`):
+           - HOD parameters (when `hod_type` is `'independent'`):
 
-                - **cen_model** (*str*): Central occupation functional form. Options are `'hmq'`
-                  (default, modified HMQ) or `'asymsigmoid'` (asymmetric sigmoid, Linde et al. 2026,
-                  `arXiv:2605.21436 <https://arxiv.org/abs/2605.21436>`_, Eq. 42).
+                - **cen_model** (*str*): Central occupation functional form, `'hmq'` (default) or `'asymsigmoid'`.
 
-                - Central HOD parameters, when `cen_model` is `'hmq'` (default):
+                    - `'hmq'`: modified HMQ model (Alam et al. 2020 without the quenching term),
+                      :math:`\langle N_\mathrm{cen}\rangle \propto \phi(x)\,\Phi(\gamma x)` with
+                      :math:`x = (\log M_h - \log M_c)/\sigma_M`, where :math:`\phi` and :math:`\Phi` are the
+                      standard normal pdf and cdf. The amplitude is normalized so that the maximum of
+                      :math:`\langle N_\mathrm{cen}\rangle` equals :math:`p_\mathrm{max}`.
+                      Parameters: **p_max** (:math:`0 < p_\mathrm{max} \le 1`), **sigma_M** (:math:`> 0`),
+                      **logMc**, **gamma**.
+                    - `'asymsigmoid'`: asymmetric sigmoid (Linde et al. 2026,
+                      `arXiv:2605.21436 <https://arxiv.org/abs/2605.21436>`_, Eq. 42),
+                      :math:`\langle N_\mathrm{cen}\rangle = f_\mathrm{max}\left\{1+\left[C(a,b)\log M_\mathrm{min}/\log M_h\right]^{1/a}\right\}^{-1/b}`.
+                      Parameters: **f_max** (:math:`0 < f_\mathrm{max} \le 1`), **logMmin** (the mass where
+                      :math:`\langle N_\mathrm{cen}\rangle = f_\mathrm{max}/2`), **a** (:math:`> 0`), **b** (:math:`> 0`).
+                      Here :math:`C(a,b) = (2^b-1)^a`, which is the solution of the condition
+                      :math:`\langle N_\mathrm{cen}(M_\mathrm{min})\rangle = f_\mathrm{max}/2` stated in the paper.
+                      The expression for :math:`C(a,b)` printed in the paper does not satisfy this condition,
+                      so it is not used.
 
-                    - **p_max** (*float*): :math:`p_\mathrm{max}`
-                    - **sigma_M** (*float*): :math:`\sigma_M`
-                    - **logMc** (*float*): :math:`\log M_c`
-                    - **gamma** (*float*): :math:`\gamma`
+                - **sat_model** (*str*): Satellite occupation functional form, `'zheng_cutoff'` (default) or `'zheng2005'`.
 
-                - Central HOD parameters, when `cen_model` is `'asymsigmoid'`:
+                    - `'zheng_cutoff'`: Zheng et al. (2005) with a high-mass cutoff,
+                      :math:`\langle N_\mathrm{sat}\rangle = A_s (M_h/M_1)^\alpha \exp(-M_\mathrm{cut}/M_h)\exp(-M_h/M_\mathrm{max})`.
+                      Parameters: **A_s**, **logM1**, **alpha**, **logMcut**, **logMmax**.
+                    - `'zheng2005'`: Zheng et al. (2005),
+                      :math:`\langle N_\mathrm{sat}\rangle = A_s (M_h/M_1)^\alpha \exp(-M_\mathrm{cut}/M_h)`.
+                      Parameters: **A_s**, **logM1**, **alpha**, **logMcut**.
 
-                    - **f_max** (*float*): :math:`f_\mathrm{max}`
-                    - **logMmin** (*float*): :math:`\log M_\mathrm{min}` -- the mass where
-                      :math:`\langle N_\mathrm{cen}\\rangle = f_\mathrm{max}/2`
-                    - **a** (*float*), **b** (*float*): shape parameters;
-                      :math:`C(a,b) = (2^b-1)^a` is fixed internally by the :math:`f_\mathrm{max}/2`
-                      condition above, not a free input. Real best-fit :math:`b` can be as small
-                      as :math:`\sim 10^{-10}`; the implementation evaluates everything in log
-                      space to stay finite in that regime.
-
-                - **sat_model** (*str*): Satellite occupation functional form (any `cen_model`):
-
-                    - `'zheng_cutoff'` (default): Zheng 2005 with a high-mass cutoff,
-                      :math:`\langle N_\mathrm{sat}\\rangle = A_s (M_h/M_1)^\\alpha \exp(-M_\mathrm{cut}/M_h)\exp(-M_h/M_\mathrm{max})`
-                    - `'zheng2005'`: Zheng 2005,
-                      :math:`\langle N_\mathrm{sat}\\rangle = A_s (M_h/M_1)^\\alpha \exp(-M_\mathrm{cut}/M_h)`
-
-                - Satellite HOD parameters:
-
-                    - **A_s** (*float*): :math:`A_s`
-                    - **alpha** (*float*): :math:`\\alpha`
-                    - **logM1** (*float*): :math:`\log M_1`
-                    - **logMcut** (*float*): :math:`\log M_\mathrm{cut}`
-                    - **logMmax** (*float*): :math:`\log M_\mathrm{max}` (only for `sat_model='zheng_cutoff'`)
+                Masses are in :math:`h^{-1}M_\odot` and are given as :math:`\log_{10}`.
 
            - off-centering parameters:
 
@@ -293,6 +333,10 @@ class darkemu_x_hod(base_class):
 
                 - **alpha_inc** (*float*): Incompleteness parameter, :math:`\alpha_\mathrm{inc}`
                 - **logM_inc** (*float*): Incompleteness parameter, :math:`\log M_\mathrm{inc}`
+
+                Both are optional; if both are omitted (or None), no incompleteness is applied, i.e. :math:`f_\mathrm{inc} = 1`. They must be given together. (Before the `'independent'` HOD was added, both were required.)
+
+           Missing parameters, unknown model names, and out-of-range values of **p_max**, **sigma_M**, **f_max**, **logMmin**, **a** and **b** raise ``ValueError``.
 
            Args:
               gparams (dict): a dictionary to specify galaxy parameters
@@ -902,78 +946,11 @@ class darkemu_x_hod(base_class):
         self.p_hm_satdist_computed = True
 
     def _compute_HOD(self):
-        # Model names and required parameters were checked in set_galaxy().
-        hod_type = self.gparams.get("hod_type", "standard")
-
-        # Independent central/satellite occupations (e.g. ELG-like samples)
-        if hod_type == "independent":
-            # cen_model selects the central occupation functional form:
-            #   "hmq"         : modified HMQ (default, backward compatible)
-            #   "asymsigmoid" : asymmetric sigmoid, Linde et al. 2026 (arXiv:2605.21436) Eq. (42)
-            cen_model = self.gparams.get("cen_model", "hmq")
-
-            # sat_model selects the satellite occupation functional form:
-            #   "zheng_cutoff" : Zheng 2005 + high-mass cutoff (default)
-            #   "zheng2005"    : Zheng 2005 (no high-mass cutoff)
-            sat_model = self.gparams.get("sat_model", "zheng_cutoff")
-
-            A_s = self.gparams["A_s"]
-            alpha = self.gparams["alpha"]
-            M1 = 10**self.gparams["logM1"]
-            Mcut = 10**self.gparams["logMcut"]
-
-            logMh = np.log10(self.Mh)
-
-            if cen_model == "asymsigmoid":
-                # Central HOD (asymmetric sigmoid, Linde et al. 2026, Eq. 42):
-                #   N_cen(Mh) = f_max / {1 + [C(a,b) * logMmin/logMh]^(1/a)}^(1/b)
-                # C(a,b) = (2^b - 1)^a is the exact solution of the paper's own
-                # normalization condition "N_cen(Mmin) = f_max/2" (the paper's
-                # compact bracket notation for C(a,b) does not satisfy that
-                # condition, so the normalization-derived form is used here).
-                #
-                # Best-fit b can be as small as ~1e-10 for H-alpha emitter
-                # samples, where naively evaluating (1+bracket)**(1/b) overflows,
-                # so the whole computation is done in log space.
-                f_max = self.gparams["f_max"]
-                logMmin = self.gparams["logMmin"]
-                a = np.clip(self.gparams["a"], 1e-6, 5.0)
-                b = np.clip(self.gparams["b"], 1e-12, 5.0)
-                logC = a * np.log(np.expm1(b * np.log(2.0)))
-                logMh_safe = np.maximum(logMh, 1e-6)
-                ratio = np.maximum(logMmin / logMh_safe, 1e-12)
-                log_bracket = (logC + np.log(ratio)) / a
-                bracket = np.exp(np.clip(log_bracket, -50, 50))
-                exponent = np.log1p(bracket) / b
-                Ncen = f_max * np.exp(-np.clip(exponent, 0, 700))
-            else:  # cen_model == "hmq"
-                # Central HOD (modified HMQ model)
-                p_max = self.gparams["p_max"]
-                sigma_M = self.gparams["sigma_M"]
-                logMc = self.gparams["logMc"]
-                gamma = self.gparams["gamma"]
-                term1 = 2 * p_max * (1.0 / (np.sqrt(2 * np.pi) * sigma_M))
-                term2 = np.exp(-((logMh - logMc)**2) / (2 * sigma_M**2))
-                term3 = 0.5 * (1 + special.erf(gamma * (logMh - logMc) / (np.sqrt(2) * sigma_M)))
-                Ncen = term1 * term2 * term3
-
-            # Satellite HOD (independent of the central occupation)
-            Nsat = A_s * (self.Mh / M1)**alpha * np.exp(-Mcut / self.Mh)
-            if sat_model == "zheng_cutoff":
-                Mmax = 10**self.gparams["logMmax"]
-                Nsat = Nsat * np.exp(-self.Mh / Mmax)
-
-            lambda_sat = np.zeros(self.Mh.shape)
-            sel = (Ncen > 1e-15)
-            lambda_sat[sel] = Nsat[sel] / Ncen[sel]
-            
-            # ELG correction: avoid zero-division in effective bias and other terms.
-            # Ncen can be very small for large M, so lambda_sat can be artificially huge.
-            # It's better to clip lambda_sat if it gets too large just to be safe.
-            lambda_sat[lambda_sat > 1e10] = 1e10
-
+        if self.gparams.get("hod_type", "standard") == "independent":
+            Ncen, Nsat = self._compute_independent_occupations()
+            # satellites are not conditioned on centrals, so lambda_sat is not defined
+            lambda_sat = None
         else:
-            # Fallback to the original standard HOD model
             Mmin = 10**self.gparams["logMmin"]
             sigma = np.sqrt(self.gparams["sigma_sq"])
             M1 = 10**self.gparams["logM1"]
@@ -983,25 +960,16 @@ class darkemu_x_hod(base_class):
             Ncen = 0.5*special.erfc(np.log10(Mmin/self.Mh)/sigma)
             lambda_sat = np.zeros(self.Mh.shape)
             sel = (self.Mh > kappa*Mmin)
-            
-            # Avoid division by very small Ncen in standard model as well
-            Nsat = np.zeros(self.Mh.shape)
-            Nsat[sel] = Ncen[sel] * ((self.Mh[sel]-kappa*Mmin)/M1)**alpha
-            
-            sel2 = (Ncen > 1e-15)
-            lambda_sat[sel2] = Nsat[sel2] / Ncen[sel2]
-            
-            # Clip huge values just in case
-            lambda_sat[lambda_sat > 1e10] = 1e10
+            lambda_sat[sel] = ((self.Mh[sel]-kappa*Mmin)/M1)**alpha
+            Nsat = Ncen*lambda_sat
 
-        if "alpha_inc" in self.gparams and "logM_inc" in self.gparams:
+        if self.gparams.get("alpha_inc") is not None:
             alpha_inc = self.gparams["alpha_inc"]
             logM_inc = self.gparams["logM_inc"]
             f_inc = np.maximum(0., np.minimum(
                 1., 1.+alpha_inc*(np.log10(self.Mh) - logM_inc)))
         else:
-            f_inc = np.ones_like(self.Mh)
-            
+            f_inc = np.ones_like(self.Mh)  # no incompleteness parameters given
         self.f_inc = f_inc
 
         self.Ncen = Ncen*f_inc
@@ -1011,6 +979,20 @@ class darkemu_x_hod(base_class):
         self.Ncen_mat = np.tile(self.Ncen, (len(self.fftlog_2h.k), 1)).transpose()
 
         self.HOD_computed = True
+
+    def _compute_independent_occupations(self):
+        """<Ncen> and <Nsat> for hod_type="independent" (parameters checked in set_galaxy)."""
+        g = self.gparams
+        logMh = np.log10(self.Mh)
+        if g.get("cen_model", "hmq") == "asymsigmoid":
+            Ncen = _asymsigmoid_central(logMh, g["f_max"], g["logMmin"], g["a"], g["b"])
+        else:
+            Ncen = _hmq_central(logMh, g["p_max"], g["sigma_M"], g["logMc"], g["gamma"])
+
+        Nsat = g["A_s"]*(self.Mh/10**g["logM1"])**g["alpha"]*np.exp(-10**g["logMcut"]/self.Mh)
+        if g.get("sat_model", "zheng_cutoff") == "zheng_cutoff":
+            Nsat = Nsat*np.exp(-self.Mh/10**g["logMmax"])
+        return Ncen, Nsat
 
     def _compute_p_1hcs(self, redshift):
         if self.logdens_computed == False:
@@ -1031,16 +1013,12 @@ class darkemu_x_hod(base_class):
             (1. - poff + poff*np.exp(-0.5*self.k_1h_mat**2*(Roff*self.R200_mat)**2))
         Nsat_mat = np.tile(self.Nsat, (len(self.fftlog_1h.k), 1)).transpose()
         Hs_1h = Nsat_mat/self.ng*self.p_hm_dist_1h
-
         if self.gparams.get("hod_type", "standard") == "independent":
-            # For ELGs, assume independent Ncen and Nsat: <Ncen Nsat> = <Ncen><Nsat>
-            Ncen_mat = np.tile(self.Ncen, (len(self.fftlog_1h.k), 1)).transpose()
-            self.p_1hcs = self.do_integration(
-                Hc_1h_over_Ncen*Ncen_mat*Hs_1h*self.dndM_mat*self.Mh_mat, axis=0, dx=self.dlogMh)
-        else:
-            # In standard HOD, <Ncen Nsat> = <Nsat>
-            self.p_1hcs = self.do_integration(
-                Hc_1h_over_Ncen*Hs_1h*self.dndM_mat*self.Mh_mat, axis=0, dx=self.dlogMh)
+            # independent occupations: <Ncen Nsat> = <Ncen><Nsat>
+            Hs_1h = Hs_1h*np.tile(self.Ncen, (len(self.fftlog_1h.k), 1)).transpose()
+
+        self.p_1hcs = self.do_integration(
+            Hc_1h_over_Ncen*Hs_1h*self.dndM_mat*self.Mh_mat, axis=0, dx=self.dlogMh)
 
     def _compute_p_1hss(self, redshift):
         if self.logdens_computed == False:
@@ -1055,27 +1033,19 @@ class darkemu_x_hod(base_class):
             self._compute_p_hm_satdist(redshift)
 
         if self.gparams.get("hod_type", "standard") == "independent":
-            # For ELGs, <Nsat(Nsat-1)> is approx <Nsat>^2 (assuming Poisson and independent of Ncen)
-            Nsat_mat = np.tile(self.Nsat, (len(self.fftlog_1h.k), 1)).transpose()
-            Hs_1h = Nsat_mat/self.ng*self.p_hm_dist_1h
-            
+            # independent occupations: <Nsat(Nsat-1)> = <Nsat>^2 (Poisson satellites)
+            Hs_1h = np.tile(self.Nsat, (len(self.fftlog_1h.k), 1)).transpose()/self.ng*self.p_hm_dist_1h
             self.p_1hss = self.do_integration(
                 Hs_1h*Hs_1h*self.dndM_mat*self.Mh_mat, axis=0, dx=self.dlogMh)
-        else:
-            # Standard HOD
-            Ncen_mat = np.tile(self.Ncen, (len(self.fftlog_1h.k), 1)).transpose()
-            
-            # Use small number to avoid zero division in old model as well just in case
-            lambda_sat_base = np.zeros(self.Mh.shape)
-            sel = (self.Ncen > 1e-15)
-            lambda_sat_base[sel] = self.Nsat[sel] / self.Ncen[sel]
-            
-            lambda_sat_mat = np.tile(
-                lambda_sat_base, (len(self.fftlog_1h.k), 1)).transpose()
-            lambda_1h_mat = lambda_sat_mat/self.ng*self.p_hm_dist_1h
+            return
 
-            self.p_1hss = self.do_integration(
-                lambda_1h_mat*lambda_1h_mat*Ncen_mat*self.dndM_mat*self.Mh_mat, axis=0, dx=self.dlogMh)
+        Ncen_mat = np.tile(self.Ncen, (len(self.fftlog_1h.k), 1)).transpose()
+        lambda_sat_mat = np.tile(
+            self.lambda_sat, (len(self.fftlog_1h.k), 1)).transpose()
+        lambda_1h_mat = lambda_sat_mat/self.ng*self.p_hm_dist_1h
+
+        self.p_1hss = self.do_integration(
+            lambda_1h_mat*lambda_1h_mat*Ncen_mat*self.dndM_mat*self.Mh_mat, axis=0, dx=self.dlogMh)
 
     def _compute_p_2hcc(self, redshift):
         if self.logdens_computed == False:
@@ -1092,16 +1062,36 @@ class darkemu_x_hod(base_class):
         poff = self.gparams["poff"]
         Roff = self.gparams["Roff"]
 
-        Hc_2h = self.Ncen_mat/self.ng * \
-            (1. - poff + poff * np.exp(-0.5 * self.k_2h_mat**2*(Roff*self.R200_mat)**2))
+        if False:
+            Hc_2h = self.Ncen_mat/self.ng * \
+                (1. - poff + poff * np.exp(-0.5 * self.k_2h_mat**2*(Roff*self.R200_mat)**2))
+            Hc_2hHc_2h_mat = np.zeros(
+                (len(self.Mh), len(self.Mh), len(self.fftlog_2h.k)))
+            for i in range(Hc_2hHc_2h_mat.shape[0]):
+                for j in range(Hc_2hHc_2h_mat.shape[1]):
+                    Hc_2hHc_2h_mat[i, j] = Hc_2h[i]*Hc_2h[j]
 
-        p_2hcc_M2_int = list()
-        for i, M in enumerate(self.Mh):
-            p_2hcc_M2_int.append(self.do_integration(
-                self.p_hh[i] * Hc_2h * self.dndM_mat * self.Mh_mat, axis=0, dx=self.dlogMh))
-        p_2hcc_M2_int = np.array(p_2hcc_M2_int)
-        self.p_2hcc = self.do_integration(
-            p_2hcc_M2_int * Hc_2h * self.dndM_mat * self.Mh_mat, axis=0, dx=self.dlogMh)
+            xx, yy = np.meshgrid(self.dndM, self.dndM)
+            dndMdndM_mat = np.tile(xx*yy, (len(self.fftlog_2h.k), 1, 1)).transpose()
+
+            xx, yy = np.meshgrid(self.Mh, self.Mh)
+            MhMh_mat = np.tile(xx*yy, (len(self.fftlog_2h.k), 1, 1)).transpose()
+
+            integrant = self.p_hh*Hc_2hHc_2h_mat*dndMdndM_mat*MhMh_mat
+            self.p_2hcc = self.do_integration(self.do_integration(
+                integrant, axis=0, dx=self.dlogMh), axis=0, dx=self.dlogMh)
+
+        if True:
+            Hc_2h = self.Ncen_mat/self.ng * \
+                (1. - poff + poff * np.exp(-0.5 * self.k_2h_mat**2*(Roff*self.R200_mat)**2))
+
+            p_2hcc_M2_int = list()
+            for i, M in enumerate(self.Mh):
+                p_2hcc_M2_int.append(self.do_integration(
+                    self.p_hh[i] * Hc_2h * self.dndM_mat * self.Mh_mat, axis=0, dx=self.dlogMh))
+            p_2hcc_M2_int = np.array(p_2hcc_M2_int)
+            self.p_2hcc = self.do_integration(
+                p_2hcc_M2_int * Hc_2h * self.dndM_mat * self.Mh_mat, axis=0, dx=self.dlogMh)
 
     def _compute_p_2hcs(self, redshift):
         if self.logdens_computed == False:
@@ -1149,7 +1139,6 @@ class darkemu_x_hod(base_class):
 
         Hs_2h_mat = np.tile(self.Nsat, (len(self.fftlog_2h.k), 1)
                             ).transpose()/self.ng*self.p_hm_dist_2h
-
         p_2hss_M2_int = list()
         for i, M in enumerate(self.Mh):
             p_2hss_M2_int.append(self.do_integration(

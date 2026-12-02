@@ -216,15 +216,15 @@ The default HOD (``hod_type="standard"``) conditions satellites on centrals, :ma
 
 Central occupation, ``cen_model``:
 
-- ``"hmq"`` (default): modified HMQ, :math:`\langle N_\mathrm{cen}\rangle = \frac{2p_\mathrm{max}}{\sqrt{2\pi}\sigma_M}\exp\left[-\frac{(\log M_h-\log M_c)^2}{2\sigma_M^2}\right]\frac{1}{2}\left[1+\mathrm{erf}\left(\frac{\gamma(\log M_h-\log M_c)}{\sqrt{2}\sigma_M}\right)\right]`. Parameters: ``p_max``, ``sigma_M``, ``logMc``, ``gamma``.
-- ``"asymsigmoid"``: asymmetric sigmoid (`Linde et al. 2026 <https://arxiv.org/abs/2605.21436>`__, Eq. 42), :math:`\langle N_\mathrm{cen}\rangle = f_\mathrm{max}\left\{1+\left[C(a,b)\frac{\log M_\mathrm{min}}{\log M_h}\right]^{1/a}\right\}^{-1/b}` with :math:`C(a,b)=(2^b-1)^a`, so that :math:`\langle N_\mathrm{cen}(M_\mathrm{min})\rangle = f_\mathrm{max}/2`. Parameters: ``f_max``, ``logMmin``, ``a``, ``b``.
+- ``"hmq"`` (default): modified HMQ model (`Alam et al. 2020 <https://arxiv.org/abs/1910.05095>`__ without the quenching term), :math:`\langle N_\mathrm{cen}\rangle \propto \phi(x)\,\Phi(\gamma x)` with :math:`x=(\log M_h-\log M_c)/\sigma_M`, where :math:`\phi` and :math:`\Phi` are the standard normal pdf and cdf. The amplitude is normalized so that the maximum of :math:`\langle N_\mathrm{cen}\rangle` equals :math:`p_\mathrm{max}`. Parameters: ``p_max`` (:math:`0<p_\mathrm{max}\le1`), ``sigma_M`` (:math:`>0`), ``logMc``, ``gamma``.
+- ``"asymsigmoid"``: asymmetric sigmoid (`Linde et al. 2026 <https://arxiv.org/abs/2605.21436>`__, Eq. 42), :math:`\langle N_\mathrm{cen}\rangle = f_\mathrm{max}\left\{1+\left[C(a,b)\frac{\log M_\mathrm{min}}{\log M_h}\right]^{1/a}\right\}^{-1/b}` with :math:`C(a,b)=(2^b-1)^a`, so that :math:`\langle N_\mathrm{cen}(M_\mathrm{min})\rangle = f_\mathrm{max}/2`. Parameters: ``f_max`` (:math:`0<f_\mathrm{max}\le1`), ``logMmin``, ``a`` (:math:`>0`), ``b`` (:math:`>0`).
 
 Satellite occupation, ``sat_model``:
 
 - ``"zheng_cutoff"`` (default): :math:`\langle N_\mathrm{sat}\rangle = A_s (M_h/M_1)^\alpha \exp(-M_\mathrm{cut}/M_h)\exp(-M_h/M_\mathrm{max})`. Parameters: ``A_s``, ``logM1``, ``alpha``, ``logMcut``, ``logMmax``.
 - ``"zheng2005"``: :math:`\langle N_\mathrm{sat}\rangle = A_s (M_h/M_1)^\alpha \exp(-M_\mathrm{cut}/M_h)`. Parameters: ``A_s``, ``logM1``, ``alpha``, ``logMcut``.
 
-All masses are in :math:`h^{-1}M_\odot` and are given as :math:`\log_{10}`. The off-centering and satellite-distribution keys (``poff``, ``Roff``, ``sat_dist_type``) are required as in the standard HOD, and the incompleteness keys (``alpha_inc``, ``logM_inc``) remain optional. ``set_galaxy`` raises a ``ValueError`` naming any missing parameter, so a forgotten key is never replaced by a default value.
+All masses are in :math:`h^{-1}M_\odot` and are given as :math:`\log_{10}`. The off-centering and satellite-distribution keys (``poff``, ``Roff``, ``sat_dist_type``) are required as in the standard HOD, and the incompleteness keys (``alpha_inc``, ``logM_inc``) are optional (if both are omitted, no incompleteness is applied). ``set_galaxy`` raises a ``ValueError`` naming any missing parameter, unknown model name or out-of-range value, so a forgotten or invalid key is never replaced by a default value.
 
 The parameter values below are for illustration only. After the HOD has been evaluated (e.g., by ``get_ng``), the occupations are available as ``hod.Ncen`` and ``hod.Nsat`` on the halo-mass integration grid ``hod.Mh``, which spans ``M_int_logMmin`` to ``M_int_logMmax`` in the ``config`` of ``darkemu_x_hod``.
 
@@ -243,7 +243,7 @@ The parameter values below are for illustration only. After the HOD has been eva
                     "poff": 0.0, "Roff": 0.0, "sat_dist_type": "emulator"}
 
     # the same HOD with the modified HMQ central instead (extra keys of the other model are ignored)
-    gparam_hmq = {**gparam_indep, "cen_model": "hmq", "p_max": 0.06, "sigma_M": 0.2, "logMc": 12.1, "gamma": 3.0}
+    gparam_hmq = {**gparam_indep, "cen_model": "hmq", "p_max": 0.3, "sigma_M": 0.2, "logMc": 12.1, "gamma": 3.0}
 
     sat_models = ["zheng_cutoff", "zheng2005"]
     styles = {"zheng_cutoff": "-", "zheng2005": "--"}
@@ -316,7 +316,7 @@ The observables are computed exactly as for the standard HOD. Here we compare :m
 
 .. parsed-literal::
 
-    <matplotlib.legend.Legend object at 0x154113207100>
+    <matplotlib.legend.Legend object at 0x155166cf3310>
 
 
 
